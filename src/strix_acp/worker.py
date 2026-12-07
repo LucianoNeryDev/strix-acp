@@ -7,7 +7,6 @@ string, so a syntax error is caught by the compiler instead of at runtime.
 
 import argparse
 import asyncio
-from datetime import UTC, datetime
 import json
 import os
 from pathlib import Path
@@ -208,7 +207,6 @@ async def do_preflight(args):
     return 0
 
 async def do_scan(args):
-    from strix.config import load_settings
     from strix.core.runner import run_strix_scan
     from strix.interface.scan_setup import build_targets_info, preflight_model_connection, prepare_run
     from strix.interface.utils import read_workspace_files, resolve_workspace_files
