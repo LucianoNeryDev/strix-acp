@@ -21,7 +21,7 @@ sandbox.
 | a prompt naming the run's own target or another host on that site | Continues that run, prompt kept as written |
 | a prompt naming the run's target and another site | Continues the run and hands the other site to the agent as added scope, once that site is authorized too |
 | a new thread or fork in a workspace that has runs | Inherits the newest run, so follow-up prompts continue it |
-| `/resume [run\|path] [instruction]` | Continues a named run, a run directory, or the workspace's newest |
+| `/resume [run\|path] [instruction]` | Continues a named run, a run directory, or the workspace's newest; only runs under this workspace's `strix_runs/` |
 | `/new <target> [instructions]` | Forces a fresh run |
 | `/runs` | Lists runs under the workspace, with finding counts |
 | `/preflight [model]` | Checks model connectivity before a long scan |
@@ -165,6 +165,10 @@ explicit `/scan`, `/quick`, `/standard`, `/deep`, `/new` — starts a fresh run.
   stderr.
 - Per-session state contains working directories, run names and targets — no
   tokens. It is written mode 0600.
+- A session is bound to the absolute `cwd` the client opened it with. `/resume`
+  resolves only runs under that workspace's `strix_runs/` (no other directory,
+  no `..`), and a session reopened in a different directory starts clean
+  instead of carrying the old workspace's run and targets.
 - A resumed run's prompt is written into that run's agent session, which is
   durable: the prompt becomes part of the run's history.
 

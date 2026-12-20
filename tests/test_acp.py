@@ -322,6 +322,56 @@ class AcpServerTest(unittest.TestCase):
             self.assertIn("Not authorized to test `demo.example`", "".join(self.texts(msgs)))
         self.assertEqual(self._scan_calls(), [])
 
+    def test_session_cwd_must_be_absolute(self):
+        proc = self.start()
+        try:
+            self.rpc(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
+            self.read_until(proc, 1)
+            for i, cwd in enumerate(("relative/dir", "", None), start=2):
+                self.rpc(proc, {"jsonrpc": "2.0", "id": i, "method": "session/new",
+                                "params": {"cwd": cwd, "mcpServers": []}})
+                reply = self.read_until(proc, i)[-1]
+                self.assertEqual(reply["error"]["code"], -32602, cwd)
+        finally:
+            self.close(proc)
+
+    def test_resume_in_another_workspace_does_not_carry_its_runs(self):
+        other = self.home / "other-workspace"
+        other.mkdir()
+        proc = self.start()
+        try:
+            _init, session = self.open_session(proc)
+            sid = session["sessionId"]
+            # While open, the session cannot be re-bound to another directory.
+            self.rpc(proc, {"jsonrpc": "2.0", "id": 5, "method": "session/resume",
+                            "params": {"sessionId": sid, "cwd": str(other), "mcpServers": []}})
+            self.assertEqual(self.read_until(proc, 5)[-1]["error"]["code"], -32602)
+        finally:
+            self.close(proc)
+        state = json.loads((self.home / "state" / f"{sid}.json").read_text())
+        self.assertEqual(state["last_run"], "mock-run")
+
+        # A new process (a restarted client) reopens it in the other workspace.
+        proc = self.start()
+        try:
+            self.rpc(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
+            self.read_until(proc, 1)
+            self.rpc(proc, {"jsonrpc": "2.0", "id": 2, "method": "session/resume",
+                            "params": {"sessionId": sid, "cwd": str(other), "mcpServers": []}})
+            self.assertIn("result", self.read_until(proc, 2)[-1])
+            msgs = self._prompt_in(proc, sid, "/resume keep going")
+        finally:
+            self.close(proc)
+        self.assertIn("No Strix run to resume in this workspace", "".join(self.texts(msgs)))
+        state = json.loads((self.home / "state" / f"{sid}.json").read_text())
+        self.assertEqual((state["cwd"], state["last_run"]), (str(other), None))
+        self.assertEqual(self._scan_calls(), [])
+
+    def _prompt_in(self, proc, sid, text, req_id=9):
+        self.rpc(proc, {"jsonrpc": "2.0", "id": req_id, "method": "session/prompt",
+                        "params": {"sessionId": sid, "prompt": [{"type": "text", "text": text}]}})
+        return self.read_until(proc, req_id)
+
     def test_capabilities_and_runs(self):
         proc = self.start()
         try:

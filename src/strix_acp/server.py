@@ -764,9 +764,15 @@ class StrixAcpServer:
                     payload = loaded
             except (OSError, json.JSONDecodeError):
                 payload = {}
+        stored_cwd = str(payload.get("cwd") or "")
+        if cwd and stored_cwd and not self._same_dir(stored_cwd, cwd):
+            # The client reopened this session in another workspace. Its runs and
+            # targets belong to the old one: start clean where the client is.
+            payload = {k: v for k, v in payload.items() if k in ("model_id", "reasoning_effort", "scan_mode", "scope_mode")}
+            stored_cwd = ""
         session = SessionState(
             session_id=session_id,
-            cwd=str(payload.get("cwd") or cwd or os.getcwd()),
+            cwd=str(stored_cwd or cwd or os.getcwd()),
             model_id=str(payload.get("model_id") or self._default_model),
             reasoning_effort=str(payload.get("reasoning_effort") or "high"),
             scan_mode=str(payload.get("scan_mode") or "deep"),
@@ -784,13 +790,34 @@ class StrixAcpServer:
         self._save_session(session)
         return session
 
+    @staticmethod
+    def _same_dir(a: str, b: str) -> bool:
+        try:
+            return Path(a).expanduser().resolve() == Path(b).expanduser().resolve()
+        except (OSError, RuntimeError):
+            return False
+
+    @staticmethod
+    def _valid_cwd(value: Any) -> str | None:
+        """ACP requires an absolute working directory; anything else is invalid params."""
+        if not isinstance(value, str) or not value or "\x00" in value or not Path(value).is_absolute():
+            return None
+        return value
+
     def handle_session_resume(self, req_id: Any, params: dict[str, Any]) -> None:
         session_id = params.get("sessionId")
         if not isinstance(session_id, str) or not session_id:
             self.send_error(req_id, -32602, "Missing sessionId")
             return
-        cwd = str(params.get("cwd") or os.getcwd())
-        s = self._get_session(session_id) or self._restore_session(session_id, cwd)
+        cwd = self._valid_cwd(params.get("cwd"))
+        if cwd is None:
+            self.send_error(req_id, -32602, "cwd must be an absolute path")
+            return
+        s = self._get_session(session_id)
+        if s is not None and not self._same_dir(s.cwd, cwd):
+            self.send_error(req_id, -32602, "Session is open in another workspace")
+            return
+        s = s or self._restore_session(session_id, cwd)
         self.send_result(
             req_id,
             {"modes": self._modes_state(s), "configOptions": self._config_options(s)},
@@ -804,9 +831,11 @@ class StrixAcpServer:
         )
 
     def handle_session_new(self, req_id: Any, params: dict[str, Any]) -> None:
+        cwd = self._valid_cwd(params.get("cwd"))
+        if cwd is None:
+            self.send_error(req_id, -32602, "cwd must be an absolute path")
+            return
         session_id = str(uuid.uuid4())
-        cwd_raw = params.get("cwd") or os.getcwd()
-        cwd = str(Path(str(cwd_raw)).expanduser())
         # Strix loads its own MCP config in the worker.
         session = SessionState(
             session_id=session_id,
@@ -1179,26 +1208,31 @@ class StrixAcpServer:
 
     @staticmethod
     def _locate_run(raw: str, cwd: str) -> tuple[str, str] | None:
-        """Resolve a run name or a path to (run_name, workspace)."""
-        cand = Path(raw).expanduser()
-        if not cand.is_absolute():
-            cand = Path(cwd) / cand
-        if (cand / "run.json").is_file() and cand.parent.name == "strix_runs":
-            return cand.name, str(cand.parent.parent)
-        named = Path(cwd) / "strix_runs" / raw
-        if (named / "run.json").is_file():
-            return named.name, str(named.parent.parent)
+        """Resolve a run name or a run directory to (run_name, workspace).
+
+        Only runs in ``cwd/strix_runs`` resolve: a path or a name with ``..`` that
+        leads into another workspace is not a run of this session.
+        """
+        try:
+            runs_root = (Path(cwd).expanduser() / "strix_runs").resolve()
+            cand = Path(raw).expanduser()
+            if not cand.is_absolute():
+                cand = Path(cwd) / cand
+            cand = cand.resolve()
+            named = (runs_root / raw).resolve()
+        except (OSError, RuntimeError):
+            return None
+        for run_dir in (cand, named):
+            if run_dir.parent == runs_root and (run_dir / "run.json").is_file():
+                return run_dir.name, str(runs_root.parent)
         return None
 
-    @staticmethod
-    def _session_last_run(s: SessionState) -> tuple[str, str] | None:
+    @classmethod
+    def _session_last_run(cls, s: SessionState) -> tuple[str, str] | None:
+        """The session's last run, only if it still lives in the session's workspace."""
         if not s.last_run:
             return None
-        if s.last_run_dir:
-            run_dir = Path(s.last_run_dir)
-            if run_dir.parent.name == "strix_runs":
-                return run_dir.name, str(run_dir.parent.parent)
-        return s.last_run, s.cwd
+        return cls._locate_run(s.last_run_dir or s.last_run, s.cwd)
 
     def _plan_prompt(
         self,
@@ -1342,9 +1376,7 @@ class StrixAcpServer:
         if resume_requested:
             instruction = resume_instruction
             if resume_selector:
-                located = self._locate_run(resume_selector, cwd) or (
-                    self._locate_run(resume_selector, last_run[1]) if last_run else None
-                )
+                located = self._locate_run(resume_selector, cwd)
                 if located is None:
                     return ScanPlan(
                         kind="error",

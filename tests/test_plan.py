@@ -131,12 +131,19 @@ class PlanTest(unittest.TestCase):
         self.assertEqual((plan.kind, plan.resume_run, plan.instruction),
                          ("resume", "demo_ab12", "check the login flow"))
 
+        inside = self.work / "strix_runs" / "demo_ab12"
+        plan = self.plan(f"/resume {inside} keep going")
+        self.assertEqual((plan.kind, plan.resume_run), ("resume", "demo_ab12"))
+        self.assertEqual(plan.resume_workspace, str(self.work.resolve()))
+
+        # A run in another workspace is not this session's to resume, by path or by `..`.
         other = Path(self._tmp.name) / "other" / "strix_runs" / "other_cd34"
         other.mkdir(parents=True)
         (other / "run.json").write_text("{}")
-        plan = self.plan(f"/resume {other} keep going")
-        self.assertEqual((plan.kind, plan.resume_run), ("resume", "other_cd34"))
-        self.assertEqual(plan.resume_workspace, str(other.parent.parent))
+        for selector in (str(other), "../../other/strix_runs/other_cd34", "strix_runs/../../other/strix_runs/other_cd34"):
+            plan = self.plan(f"/resume {selector} keep going", last=("demo_ab12", str(self.work)))
+            self.assertEqual(plan.kind, "error", selector)
+            self.assertIn("is not a Strix run in this workspace", plan.error)
 
         plan = self.plan("/resume summarise what you found", last=("demo_ab12", str(self.work)))
         self.assertEqual((plan.kind, plan.resume_run), ("resume", "demo_ab12"))
