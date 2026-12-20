@@ -36,6 +36,9 @@ options, so the client's model/options UI drives them.
 
 ## Authorizing targets
 
+*Unreleased: on `dev`, not in 1.9.1. Release 1.9.1 scans any target a prompt
+names, without a targets file.*
+
 Strix attacks what it is pointed at, so strix-acp starts or resumes a run only
 when every target is authorized. Any host-like word in a prompt counts as a
 target: "compare with competitor.example" is refused unless that host is
@@ -157,15 +160,16 @@ explicit `/scan`, `/quick`, `/standard`, `/deep`, `/new` — starts a fresh run.
   written permission to test.
 - The adapter reads the model key from the env file (or the environment) and
   hands it to the worker through the worker's environment, never through argv,
-  where any local user could read it with `ps`.
-- Worker stderr, worker error messages and internal errors are redacted before
+  where any local user could read it with `ps`. *Unreleased: release 1.9.1
+  passes the key to the worker as `--api-key` on its command line.*
+- *Unreleased:* worker stderr, worker error messages and internal errors are redacted before
   they reach the client: the key itself, secret-named environment values,
   `Bearer` values, URL passwords and common token shapes become `[redacted]`.
   JSON-RPC errors carry no traceback; a redacted one goes to the adapter's
   stderr.
 - Per-session state contains working directories, run names and targets — no
   tokens. It is written mode 0600.
-- A session is bound to the absolute `cwd` the client opened it with. `/resume`
+- *Unreleased:* a session is bound to the absolute `cwd` the client opened it with. `/resume`
   resolves only runs under that workspace's `strix_runs/` (no other directory,
   no `..`), and a session reopened in a different directory starts clean
   instead of carrying the old workspace's run and targets.
@@ -174,7 +178,7 @@ explicit `/scan`, `/quick`, `/standard`, `/deep`, `/new` — starts a fresh run.
 
 ## Protocol
 
-[docs/PROTOCOL.md](docs/PROTOCOL.md) lists the ACP methods, capabilities,
+[docs/PROTOCOL.md](docs/PROTOCOL.md) (describes `dev`) lists the ACP methods, capabilities,
 extensions, error codes and the worker's event stream. The session lifecycle is
 validated against the ACP v1 JSON Schema in `tests/test_protocol_schema.py`.
 
