@@ -155,6 +155,41 @@ class AcpServerTest(unittest.TestCase):
                 stream.close()
         proc.wait(timeout=5)
 
+    def _prompt(self, proc, text):
+        _init, session = self.open_session(proc)
+        self.rpc(proc, {"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+                        "params": {"sessionId": session["sessionId"], "prompt": [{"type": "text", "text": text}]}})
+        return self.read_until(proc, 3)
+
+    def test_api_key_is_not_in_worker_argv(self):
+        proc = self.start()
+        try:
+            self._prompt(proc, "/preflight")
+        finally:
+            self.close(proc)
+        calls = [json.loads(line) for line in self.argv_log.read_text().splitlines()]
+        self.assertTrue(calls)
+        for argv in calls:
+            self.assertNotIn("test-key", argv)
+            self.assertNotIn("--api-key", argv)
+
+    def test_worker_stderr_is_redacted(self):
+        leaky = self.script(
+            "leaky-python",
+            "import os, sys\n"
+            "key = os.environ.get('LLM_API_KEY', '')\n"
+            "sys.stderr.write(f'litellm.AuthenticationError: invalid key {key} for model\\n')\n"
+            "raise SystemExit(3)\n",
+        )
+        proc = self.start({"STRIX_PYTHON": str(leaky)})
+        try:
+            msgs = self._prompt(proc, "/preflight")
+        finally:
+            self.close(proc)
+        text = "".join(self.texts(msgs))
+        self.assertIn("invalid key [redacted]", text)
+        self.assertNotIn("test-key", text)
+
     def test_capabilities_and_runs(self):
         proc = self.start()
         try:

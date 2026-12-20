@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- The model API key was passed to the worker as `--api-key` on its command
+  line, readable by any local user through `ps` while a scan ran, although the
+  README said it travelled in the environment. It now goes through the
+  worker's environment only.
+- Worker stderr, worker error messages and preflight errors are redacted before
+  they are shown to the client, and JSON-RPC internal errors no longer carry a
+  Python traceback.
+
 ### Added
 
 - Forgejo Actions workflow that runs the test suite on Python 3.11 and 3.13 and

@@ -467,6 +467,9 @@ def main():
     sc.add_argument("--resume", default="")
     sc.add_argument("--workspace", default="")
     args = parser.parse_args()
+    # The adapter passes the key in the environment; --api-key stays for manual runs.
+    env_key = os.environ.pop("STRIX_ACP_API_KEY", "")
+    args.api_key = args.api_key or env_key
     if args.cmd == "preflight":
         raise SystemExit(asyncio.run(do_preflight(args)))
     raise SystemExit(asyncio.run(do_scan(args)))
