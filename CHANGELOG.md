@@ -26,15 +26,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without authorization. `STRIX_ACP_AUTHORIZATION=ask` additionally offers the
   client's `session/request_permission` dialog for unlisted targets.
   **Breaking:** list your targets before upgrading.
-
-### Added
-
-- Forgejo Actions workflow that runs the test suite on Python 3.11 and 3.13 and
-  builds the wheel.
-- Tests for adapter behaviours that were only covered in the original harness.
-- Files attached to a prompt are staged in the sandbox workspace with
-  `--workspace-file` and named in the instruction, on a fresh run and on a
-  resume.
+- Sessions are confined to their workspace. `/resume` with a path or a name
+  containing `..` could continue, and write into, a run in any directory; it
+  now resolves only runs under the session's `strix_runs/`. A session reopened
+  with `session/resume` in a different directory no longer carries the old
+  workspace's run and targets, and an open session cannot be re-bound to
+  another directory.
 
 ### Fixed
 
@@ -53,6 +50,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `docker info` probe that times out or cannot be executed is reported as a
   message instead of failing the prompt with an internal error. The probe now
   allows 30 seconds, and `STRIX_DOCKER_PROBE_TIMEOUT` overrides it.
+- `session/new` and `session/resume` reject a missing or relative `cwd` with
+  `-32602 Invalid params`, as ACP requires an absolute path, instead of
+  resolving it against the adapter's own working directory.
+
+### Added
+
+- Forgejo Actions workflow that runs the test suite on Python 3.11 and 3.13 and
+  builds the wheel.
+- Tests for adapter behaviours that were only covered in the original harness.
+- Files attached to a prompt are staged in the sandbox workspace with
+  `--workspace-file` and named in the instruction, on a fresh run and on a
+  resume.
 
 ## [1.9.0] - 2026-11-19
 
