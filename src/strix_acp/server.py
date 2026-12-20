@@ -703,7 +703,7 @@ class StrixAcpServer:
                     "loadSession": False,
                     "promptCapabilities": {"image": False, "audio": False, "embeddedContext": True},
                     "mcpCapabilities": {"http": False, "sse": False, "acp": False},
-                    "sessionCapabilities": {"delete": {}, "resume": {}},
+                    "sessionCapabilities": {"close": {}, "delete": {}, "resume": {}},
                 },
                 "authMethods": [],
             },
@@ -1844,6 +1844,9 @@ class StrixAcpServer:
                     continue
                 if isinstance(req, dict):
                     self.dispatch(req)
+                else:
+                    # ACP has no batches; anything but an object is not a request.
+                    self.send_error(None, -32600, "Invalid request: expected a JSON-RPC object")
         finally:
             self.shutdown()
         return 0

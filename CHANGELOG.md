@@ -50,12 +50,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `docker info` probe that times out or cannot be executed is reported as a
   message instead of failing the prompt with an internal error. The probe now
   allows 30 seconds, and `STRIX_DOCKER_PROBE_TIMEOUT` overrides it.
+- A JSON line that is not an object (for example a batch array) gets
+  `-32600 Invalid request` instead of being ignored.
 - `session/new` and `session/resume` reject a missing or relative `cwd` with
   `-32602 Invalid params`, as ACP requires an absolute path, instead of
   resolving it against the adapter's own working directory.
 
 ### Added
 
+- `docs/PROTOCOL.md`: the ACP methods, capabilities, extensions, error codes and
+  worker events, and a conformance test that validates the session lifecycle
+  against the ACP v1 JSON Schema (release `schema-v1.39.0`).
+- `sessionCapabilities.close` is advertised; `session/close` was already
+  handled.
 - Forgejo Actions workflow that runs the test suite on Python 3.11 and 3.13 and
   builds the wheel.
 - Tests for adapter behaviours that were only covered in the original harness.
