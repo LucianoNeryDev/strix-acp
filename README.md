@@ -172,10 +172,18 @@ explicit `/scan`, `/quick`, `/standard`, `/deep`, `/new` — starts a fresh run.
 - A resumed run's prompt is written into that run's agent session, which is
   durable: the prompt becomes part of the run's history.
 
+## Protocol
+
+[docs/PROTOCOL.md](docs/PROTOCOL.md) lists the ACP methods, capabilities,
+extensions, error codes and the worker's event stream. The session lifecycle is
+validated against the ACP v1 JSON Schema in `tests/test_protocol_schema.py`.
+
 ## Development
 
 ```bash
 python -m unittest discover -s tests -v
+# with the ACP schema conformance test (needs jsonschema):
+uv run --no-project --with jsonschema python -m unittest discover -s tests
 ```
 
 The tests use a fake Strix interpreter (`STRIX_PYTHON`), so they need no Docker,
