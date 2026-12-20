@@ -28,6 +28,7 @@ import uuid
 
 from . import __version__
 from .redact import redact, secret_values
+from .scope import TargetAllowlist, authorization_mode, refusal_message
 
 SERVER_NAME = "strix-acp"
 SERVER_VERSION = __version__
@@ -376,9 +377,11 @@ class ScanPlan:
     workspace_files: list[str] = field(default_factory=list)
     resume_run: str | None = None
     resume_workspace: str | None = None
-    # Targets in the prompt that the resumed run does not cover yet; they are
-    # authorized by this prompt and passed to the agent as added scope.
+    # Targets in the prompt that the resumed run does not cover yet; once
+    # authorized they are passed to the agent as added scope.
     extra_targets: list[str] = field(default_factory=list)
+    # Every target the prompt names explicitly, including ones on the run's site.
+    mentioned_targets: list[str] = field(default_factory=list)
     error: str = ""
 
 
@@ -390,6 +393,9 @@ class StrixAcpServer:
         self._default_model, self._models = build_model_catalog()
         self._model_ids = {m["modelId"] for m in self._models}
         self._strix_python = find_strix_python()
+        # Requests this agent sent to the client, waiting for their responses.
+        self._pending: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
+        self._pending_lock = threading.Lock()
 
     def send(self, payload: dict[str, Any]) -> None:
         line = json.dumps(payload, ensure_ascii=False)
@@ -405,6 +411,105 @@ class StrixAcpServer:
         if data is not None:
             err["data"] = data
         self.send({"jsonrpc": "2.0", "id": req_id, "error": err})
+
+    def request(
+        self, method: str, params: dict[str, Any], s: SessionState | None = None, timeout: float = 600.0
+    ) -> dict[str, Any]:
+        """Send a JSON-RPC request to the client and wait for its response.
+
+        Returns ``{"result": ...}`` or ``{"error": ...}``. A cancelled session or a
+        client that does not answer within ``timeout`` yields an error, never a result.
+        """
+        req_id = f"strix-acp-{uuid.uuid4()}"
+        done = threading.Event()
+        slot: dict[str, Any] = {}
+        with self._pending_lock:
+            self._pending[req_id] = (done, slot)
+        try:
+            self.send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+            waited = 0.0
+            while not done.wait(0.2):
+                waited += 0.2
+                if (s is not None and s.cancelled) or waited >= timeout:
+                    return {"error": {"code": -32800, "message": "cancelled or not answered"}}
+            return slot
+        finally:
+            with self._pending_lock:
+                self._pending.pop(req_id, None)
+
+    def _handle_response(self, msg: dict[str, Any]) -> None:
+        with self._pending_lock:
+            pending = self._pending.get(str(msg.get("id")))
+        if pending is None:
+            return
+        done, slot = pending
+        if "error" in msg:
+            slot["error"] = msg["error"]
+        else:
+            slot["result"] = msg.get("result")
+        done.set()
+
+    def _authorize_targets(self, s: SessionState, plan: ScanPlan) -> tuple[bool, list[str]]:
+        """Check every target a plan would test. Returns (authorized, refused targets).
+
+        A fresh run tests the plan's targets; a resumed run tests the run's recorded
+        targets plus anything the prompt names, so a follow-up cannot widen a run's
+        scope without the same authorization a new run needs.
+        """
+        if plan.kind == "resume":
+            assert plan.resume_run and plan.resume_workspace
+            recorded = self._run_targets(Path(plan.resume_workspace) / "strix_runs" / plan.resume_run)
+            candidates = recorded + plan.mentioned_targets
+        else:
+            candidates = list(plan.targets)
+        candidates = list(dict.fromkeys(candidates))
+        allow = TargetAllowlist.load()
+        pending = [t for t in candidates if not allow.permits(t, s.cwd)]
+        if not pending:
+            return True, []
+        if authorization_mode() != "ask":
+            return False, pending
+        refused = [t for t in pending if not self._ask_permission(s, t)]
+        return not refused, refused
+
+    def _ask_permission(self, s: SessionState, target: str) -> bool:
+        """Ask the user, through the client, to authorize one target for this prompt."""
+        reply = self.request(
+            "session/request_permission",
+            {
+                "sessionId": s.session_id,
+                "toolCall": {
+                    "toolCallId": f"authorize-{uuid.uuid4()}",
+                    "title": f"Authorize a Strix penetration test of {target}",
+                    "kind": "execute",
+                    "status": "pending",
+                    "rawInput": {"target": target},
+                    "content": [
+                        {
+                            "type": "content",
+                            "content": {
+                                "type": "text",
+                                "text": (
+                                    f"Strix will actively attack `{target}`. Allow only if you own it "
+                                    "or have written permission to test it."
+                                ),
+                            },
+                        }
+                    ],
+                },
+                "options": [
+                    {"optionId": "allow-once", "name": "Allow for this prompt", "kind": "allow_once"},
+                    {"optionId": "reject-once", "name": "Reject", "kind": "reject_once"},
+                ],
+            },
+            s=s,
+        )
+        outcome = (reply.get("result") or {}).get("outcome") if isinstance(reply.get("result"), dict) else None
+        return (
+            isinstance(outcome, dict)
+            and outcome.get("outcome") == "selected"
+            and outcome.get("optionId") == "allow-once"
+        )
 
     def send_update(self, session_id: str, update: dict[str, Any]) -> None:
         self.send(
@@ -1310,6 +1415,7 @@ class StrixAcpServer:
                 resume_run=run_name,
                 resume_workspace=workspace,
                 extra_targets=extra_targets,
+                mentioned_targets=targets if had_explicit_targets else [],
             )
 
         return ScanPlan(
@@ -1500,6 +1606,15 @@ class StrixAcpServer:
                 self.send_result(req_id, {"stopReason": "end_turn"})
                 return
 
+            authorized, refused = self._authorize_targets(s, plan)
+            if not authorized:
+                self.emit_text(
+                    s.session_id,
+                    refusal_message(refused, TargetAllowlist.load(), authorization_mode()),
+                )
+                self.send_result(req_id, {"stopReason": "cancelled" if s.cancelled else "end_turn"})
+                return
+
             user_text = plan.instruction.strip()
             if plan.workspace_files:
                 staged = ", ".join(f"`/workspace/{Path(p).name}`" for p in plan.workspace_files)
@@ -1516,7 +1631,7 @@ class StrixAcpServer:
                 scope = ", ".join(f"`{t}`" for t in plan.extra_targets)
                 instruction = (
                     f"{instruction}\n\n"
-                    f"Additional in-scope target(s) authorized by this message: {scope}. "
+                    f"Additional in-scope target(s), authorized by the operator: {scope}. "
                     "Keep this run's existing state and findings: they are part of the "
                     "same assessment, and the new targets are reachable from what was "
                     "already found."
@@ -1622,6 +1737,10 @@ class StrixAcpServer:
     def dispatch(self, req: dict[str, Any]) -> None:
         method = req.get("method")
         req_id = req.get("id")
+        if method is None and ("result" in req or "error" in req):
+            # A response to a request this agent sent (session/request_permission).
+            self._handle_response(req)
+            return
         params = req.get("params")
         if not isinstance(params, dict):
             params = {}

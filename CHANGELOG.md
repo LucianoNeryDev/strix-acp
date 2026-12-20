@@ -16,6 +16,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Worker stderr, worker error messages and preflight errors are redacted before
   they are shown to the client, and JSON-RPC internal errors no longer carry a
   Python traceback.
+- Scan targets need explicit authorization. A prompt whose targets are not in
+  the operator's targets file (`$XDG_CONFIG_HOME/strix-acp/targets`, or
+  `STRIX_ACP_TARGETS`) or inside the session's workspace is refused before
+  Docker or the model is touched. Previously any host-like word in a prompt
+  started a live scan of that host. Resumed runs are checked against their
+  recorded targets and every target the follow-up names, so a follow-up can no
+  longer add a site, or a subdomain of the run's site, to a run's scope
+  without authorization. `STRIX_ACP_AUTHORIZATION=ask` additionally offers the
+  client's `session/request_permission` dialog for unlisted targets.
+  **Breaking:** list your targets before upgrading.
 
 ### Added
 

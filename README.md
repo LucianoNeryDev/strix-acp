@@ -15,11 +15,11 @@ sandbox.
 
 | Prompt | What happens |
 | --- | --- |
-| `https://example.com` | Fresh scan of that target |
+| `https://example.com` | Fresh scan of that target, if it is authorized (see [Authorizing targets](#authorizing-targets)) |
 | `/scan <target> [instructions]`, `/quick`, `/standard`, `/deep` | Fresh scan with that mode |
 | any prompt with no target | Continues the session's current run |
 | a prompt naming the run's own target or another host on that site | Continues that run, prompt kept as written |
-| a prompt naming the run's target and another site | Continues the run and hands the other site to the agent as added scope |
+| a prompt naming the run's target and another site | Continues the run and hands the other site to the agent as added scope, once that site is authorized too |
 | a new thread or fork in a workspace that has runs | Inherits the newest run, so follow-up prompts continue it |
 | `/resume [run\|path] [instruction]` | Continues a named run, a run directory, or the workspace's newest |
 | `/new <target> [instructions]` | Forces a fresh run |
@@ -33,6 +33,46 @@ forking a new directory.
 
 Model picker, reasoning effort, scan mode and scope mode are exposed as ACP config
 options, so the client's model/options UI drives them.
+
+## Authorizing targets
+
+Strix attacks what it is pointed at, so strix-acp starts or resumes a run only
+when every target is authorized. Any host-like word in a prompt counts as a
+target: "compare with competitor.example" is refused unless that host is
+listed. Nothing runs, and no Docker or model call is made, until all targets
+pass.
+
+- **The session's workspace** (the directory the client opened) and anything
+  inside it may always be reviewed: that is a local, white-box scan of your own
+  checkout.
+- **Everything else** must be listed in the targets file,
+  `$XDG_CONFIG_HOME/strix-acp/targets` (override with `STRIX_ACP_TARGETS`):
+
+  ```text
+  example.com                    # that host only, any scheme, port and path
+  *.example.com                  # its subdomains, not example.com itself
+  192.0.2.10                     # one IP address
+  192.0.2.0/24                   # every address in a network
+  https://github.com/org/repo    # a repository or URL prefix
+  /home/me/src/app               # a local directory and everything below it
+  ```
+
+  Host names are never resolved, and a subdomain is not covered by its parent
+  unless the `*.` entry is there. The file must belong to you and must not be
+  writable by group or others; otherwise it is ignored.
+- **Resumed runs** are checked too: the run's recorded targets and every target
+  the follow-up prompt names. A follow-up cannot widen a run's scope without
+  the same authorization a new run needs.
+- **Ask mode** (`STRIX_ACP_AUTHORIZATION=ask`) also asks the user through the
+  client's `session/request_permission` dialog for each unlisted target, with
+  "Allow for this prompt" and "Reject" options. A rejected, cancelled or
+  unanswered request refuses the prompt. Clients that approve permission
+  requests automatically (for example a full-access mode) make this an
+  automatic yes, so keep the default `allowlist` mode there.
+
+What the agent then does inside the sandbox is Strix's own behaviour: the
+adapter passes only authorized targets and says so in the instruction, but it
+cannot stop the agent from following a link it finds.
 
 ## Requirements
 
@@ -74,6 +114,8 @@ Any ACP client that launches a command and speaks v1 works the same way.
 | --- | --- | --- |
 | `STRIX_PYTHON` | uv tool venv, else the `strix` shebang | Interpreter that has `strix` importable; the worker runs under it |
 | `STRIX_BIN` | `strix` on `PATH` | Used to discover that interpreter |
+| `STRIX_ACP_TARGETS` | `$XDG_CONFIG_HOME/strix-acp/targets` | Authorized targets, one per line (see above) |
+| `STRIX_ACP_AUTHORIZATION` | `allowlist` | `ask` also offers the client's permission dialog for unlisted targets |
 | `STRIX_ACP_STATE` | `$XDG_STATE_HOME/strix-acp/sessions` | Where per-session state is kept (mode 0600) |
 | `STRIX_OPENCODE_GO_ENV` | `$XDG_CONFIG_HOME/strix-acp/opencode-go.env` | Env file holding `OPENCODE_GO_API_KEY` |
 | `STRIX_OPENROUTER_ENV` | `$XDG_CONFIG_HOME/strix-acp/openrouter.env` | Env file holding `OPENROUTER_API_KEY` |
@@ -100,15 +142,19 @@ from zero.
 
 Continuity is decided by site, not by string equality: `api.example.com`,
 `https://example.com/login` and `example.com:8443` all belong to a run on
-`example.com`. When a prompt names both that site and an unrelated host, the run
-continues and the unrelated host is delivered to the agent as additional
-authorized scope. Only a prompt whose targets share no site with the run — or an
+`example.com`. Continuity is not authorization: each of those must still be
+authorized before the run resumes (`api.example.com` needs its own entry or
+`*.example.com`). When a prompt names both that site and an authorized
+unrelated host, the run continues and the other host is delivered to the agent
+as additional scope. Only a prompt whose targets share no site with the run — or an
 explicit `/scan`, `/quick`, `/standard`, `/deep`, `/new` — starts a fresh run.
 
 ## Security notes
 
-- This is a tool for authorized testing. Strix only scans targets you own or are
-  permitted to test; the adapter adds no scope of its own.
+- This is a tool for authorized testing. The adapter refuses any target that is
+  not in your targets file or inside the session's workspace (see
+  [Authorizing targets](#authorizing-targets)); scan only what you own or have
+  written permission to test.
 - The adapter reads the model key from the env file (or the environment) and
   hands it to the worker through the worker's environment, never through argv,
   where any local user could read it with `ps`.
