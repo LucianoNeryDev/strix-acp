@@ -109,9 +109,14 @@ explicit `/scan`, `/quick`, `/standard`, `/deep`, `/new` — starts a fresh run.
 
 - This is a tool for authorized testing. Strix only scans targets you own or are
   permitted to test; the adapter adds no scope of its own.
-- Credentials never pass through this process: the key file is read by the
-  worker, and the adapter passes the key to the worker through its environment,
-  not through argv.
+- The adapter reads the model key from the env file (or the environment) and
+  hands it to the worker through the worker's environment, never through argv,
+  where any local user could read it with `ps`.
+- Worker stderr, worker error messages and internal errors are redacted before
+  they reach the client: the key itself, secret-named environment values,
+  `Bearer` values, URL passwords and common token shapes become `[redacted]`.
+  JSON-RPC errors carry no traceback; a redacted one goes to the adapter's
+  stderr.
 - Per-session state contains working directories, run names and targets — no
   tokens. It is written mode 0600.
 - A resumed run's prompt is written into that run's agent session, which is

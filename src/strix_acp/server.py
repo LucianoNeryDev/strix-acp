@@ -27,6 +27,7 @@ import uuid
 
 
 from . import __version__
+from .redact import redact, secret_values
 
 SERVER_NAME = "strix-acp"
 SERVER_VERSION = __version__
@@ -1336,9 +1337,12 @@ class StrixAcpServer:
 
     def _run_worker(self, s: SessionState, worker_args: list[str], model_override: str | None = None) -> tuple[int, list[dict[str, Any]], bool]:
         env, api_key = self._worker_env(s, model_override=model_override)
+        # The key travels in the worker's environment, never in argv: a command line
+        # is readable by every local user through /proc and `ps`.
+        if api_key:
+            env["STRIX_ACP_API_KEY"] = api_key
+        secrets = secret_values(env, [api_key])
         cmd = [self._strix_python, "-u", str(WORKER_PATH), *worker_args]
-        if "--api-key" not in worker_args:
-            cmd.extend(["--api-key", api_key])
         if "--session-id" not in worker_args:
             cmd.extend(["--session-id", s.session_id])
         proc = subprocess.Popen(
@@ -1370,7 +1374,7 @@ class StrixAcpServer:
             try:
                 ev = json.loads(line)
             except json.JSONDecodeError:
-                self.emit_thought(s.session_id, line + "\n")
+                self.emit_thought(s.session_id, redact(line, secrets) + "\n")
                 continue
             events.append(ev)
             kind = ev.get("kind")
@@ -1422,14 +1426,16 @@ class StrixAcpServer:
             elif kind == "vuln_deleted":
                 self.emit_text(s.session_id, f"- **Withdrawn `{ev.get('id')}`**: {ev.get('title')}\n")
             elif kind == "error":
-                self.emit_text(s.session_id, f"\n**Strix error:** {ev.get('message')}\n")
+                self.emit_text(s.session_id, f"\n**Strix error:** {redact(str(ev.get('message')), secrets)}\n")
+            elif kind == "preflight_result" and ev.get("error"):
+                ev["error"] = redact(str(ev.get("error")), secrets)
 
         rc = proc.wait()
         err_thread.join(timeout=2)
         s.active_proc = None
         has_error = any(e.get("kind") == "error" for e in events)
         if rc != 0 and not s.cancelled and not has_error:
-            tail = "".join(stderr_lines[-40:]).strip()
+            tail = redact("".join(stderr_lines[-40:]).strip(), secrets)
             if tail:
                 self.emit_text(s.session_id, f"\n**Strix worker exited with status {rc}:**\n```\n{tail}\n```\n")
             else:
@@ -1649,15 +1655,23 @@ class StrixAcpServer:
             elif req_id is not None:
                 self.send_error(req_id, -32601, f"Method not found: {method}")
         except Exception as exc:
+            self._log_exception()
             if req_id is not None:
-                self.send_error(req_id, -32603, f"Internal error: {exc}", traceback.format_exc())
+                self.send_error(req_id, -32603, f"Internal error: {redact(str(exc))}")
 
     def _run_prompt_safe(self, req_id: Any, params: dict[str, Any]) -> None:
         try:
             self.handle_prompt(req_id, params)
         except Exception as exc:
+            self._log_exception()
             if req_id is not None:
-                self.send_error(req_id, -32603, f"Prompt failed: {exc}", traceback.format_exc())
+                self.send_error(req_id, -32603, f"Prompt failed: {redact(str(exc))}")
+
+    @staticmethod
+    def _log_exception() -> None:
+        """Write a redacted traceback to stderr, the client's log, not to the protocol stream."""
+        sys.stderr.write(redact(traceback.format_exc()))
+        sys.stderr.flush()
 
     def shutdown(self) -> None:
         with self._sessions_lock:
