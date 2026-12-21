@@ -27,6 +27,8 @@ import uuid
 
 
 from . import __version__
+from .redact import redact, secret_values
+from .scope import TargetAllowlist, authorization_mode, refusal_message
 
 SERVER_NAME = "strix-acp"
 SERVER_VERSION = __version__
@@ -375,9 +377,11 @@ class ScanPlan:
     workspace_files: list[str] = field(default_factory=list)
     resume_run: str | None = None
     resume_workspace: str | None = None
-    # Targets in the prompt that the resumed run does not cover yet; they are
-    # authorized by this prompt and passed to the agent as added scope.
+    # Targets in the prompt that the resumed run does not cover yet; once
+    # authorized they are passed to the agent as added scope.
     extra_targets: list[str] = field(default_factory=list)
+    # Every target the prompt names explicitly, including ones on the run's site.
+    mentioned_targets: list[str] = field(default_factory=list)
     error: str = ""
 
 
@@ -389,6 +393,9 @@ class StrixAcpServer:
         self._default_model, self._models = build_model_catalog()
         self._model_ids = {m["modelId"] for m in self._models}
         self._strix_python = find_strix_python()
+        # Requests this agent sent to the client, waiting for their responses.
+        self._pending: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
+        self._pending_lock = threading.Lock()
 
     def send(self, payload: dict[str, Any]) -> None:
         line = json.dumps(payload, ensure_ascii=False)
@@ -404,6 +411,105 @@ class StrixAcpServer:
         if data is not None:
             err["data"] = data
         self.send({"jsonrpc": "2.0", "id": req_id, "error": err})
+
+    def request(
+        self, method: str, params: dict[str, Any], s: SessionState | None = None, timeout: float = 600.0
+    ) -> dict[str, Any]:
+        """Send a JSON-RPC request to the client and wait for its response.
+
+        Returns ``{"result": ...}`` or ``{"error": ...}``. A cancelled session or a
+        client that does not answer within ``timeout`` yields an error, never a result.
+        """
+        req_id = f"strix-acp-{uuid.uuid4()}"
+        done = threading.Event()
+        slot: dict[str, Any] = {}
+        with self._pending_lock:
+            self._pending[req_id] = (done, slot)
+        try:
+            self.send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+            waited = 0.0
+            while not done.wait(0.2):
+                waited += 0.2
+                if (s is not None and s.cancelled) or waited >= timeout:
+                    return {"error": {"code": -32800, "message": "cancelled or not answered"}}
+            return slot
+        finally:
+            with self._pending_lock:
+                self._pending.pop(req_id, None)
+
+    def _handle_response(self, msg: dict[str, Any]) -> None:
+        with self._pending_lock:
+            pending = self._pending.get(str(msg.get("id")))
+        if pending is None:
+            return
+        done, slot = pending
+        if "error" in msg:
+            slot["error"] = msg["error"]
+        else:
+            slot["result"] = msg.get("result")
+        done.set()
+
+    def _authorize_targets(self, s: SessionState, plan: ScanPlan) -> tuple[bool, list[str]]:
+        """Check every target a plan would test. Returns (authorized, refused targets).
+
+        A fresh run tests the plan's targets; a resumed run tests the run's recorded
+        targets plus anything the prompt names, so a follow-up cannot widen a run's
+        scope without the same authorization a new run needs.
+        """
+        if plan.kind == "resume":
+            assert plan.resume_run and plan.resume_workspace
+            recorded = self._run_targets(Path(plan.resume_workspace) / "strix_runs" / plan.resume_run)
+            candidates = recorded + plan.mentioned_targets
+        else:
+            candidates = list(plan.targets)
+        candidates = list(dict.fromkeys(candidates))
+        allow = TargetAllowlist.load()
+        pending = [t for t in candidates if not allow.permits(t, s.cwd)]
+        if not pending:
+            return True, []
+        if authorization_mode() != "ask":
+            return False, pending
+        refused = [t for t in pending if not self._ask_permission(s, t)]
+        return not refused, refused
+
+    def _ask_permission(self, s: SessionState, target: str) -> bool:
+        """Ask the user, through the client, to authorize one target for this prompt."""
+        reply = self.request(
+            "session/request_permission",
+            {
+                "sessionId": s.session_id,
+                "toolCall": {
+                    "toolCallId": f"authorize-{uuid.uuid4()}",
+                    "title": f"Authorize a Strix penetration test of {target}",
+                    "kind": "execute",
+                    "status": "pending",
+                    "rawInput": {"target": target},
+                    "content": [
+                        {
+                            "type": "content",
+                            "content": {
+                                "type": "text",
+                                "text": (
+                                    f"Strix will actively attack `{target}`. Allow only if you own it "
+                                    "or have written permission to test it."
+                                ),
+                            },
+                        }
+                    ],
+                },
+                "options": [
+                    {"optionId": "allow-once", "name": "Allow for this prompt", "kind": "allow_once"},
+                    {"optionId": "reject-once", "name": "Reject", "kind": "reject_once"},
+                ],
+            },
+            s=s,
+        )
+        outcome = (reply.get("result") or {}).get("outcome") if isinstance(reply.get("result"), dict) else None
+        return (
+            isinstance(outcome, dict)
+            and outcome.get("outcome") == "selected"
+            and outcome.get("optionId") == "allow-once"
+        )
 
     def send_update(self, session_id: str, update: dict[str, Any]) -> None:
         self.send(
@@ -597,7 +703,7 @@ class StrixAcpServer:
                     "loadSession": False,
                     "promptCapabilities": {"image": False, "audio": False, "embeddedContext": True},
                     "mcpCapabilities": {"http": False, "sse": False, "acp": False},
-                    "sessionCapabilities": {"delete": {}, "resume": {}},
+                    "sessionCapabilities": {"close": {}, "delete": {}, "resume": {}},
                 },
                 "authMethods": [],
             },
@@ -658,9 +764,15 @@ class StrixAcpServer:
                     payload = loaded
             except (OSError, json.JSONDecodeError):
                 payload = {}
+        stored_cwd = str(payload.get("cwd") or "")
+        if cwd and stored_cwd and not self._same_dir(stored_cwd, cwd):
+            # The client reopened this session in another workspace. Its runs and
+            # targets belong to the old one: start clean where the client is.
+            payload = {k: v for k, v in payload.items() if k in ("model_id", "reasoning_effort", "scan_mode", "scope_mode")}
+            stored_cwd = ""
         session = SessionState(
             session_id=session_id,
-            cwd=str(payload.get("cwd") or cwd or os.getcwd()),
+            cwd=str(stored_cwd or cwd or os.getcwd()),
             model_id=str(payload.get("model_id") or self._default_model),
             reasoning_effort=str(payload.get("reasoning_effort") or "high"),
             scan_mode=str(payload.get("scan_mode") or "deep"),
@@ -678,13 +790,34 @@ class StrixAcpServer:
         self._save_session(session)
         return session
 
+    @staticmethod
+    def _same_dir(a: str, b: str) -> bool:
+        try:
+            return Path(a).expanduser().resolve() == Path(b).expanduser().resolve()
+        except (OSError, RuntimeError):
+            return False
+
+    @staticmethod
+    def _valid_cwd(value: Any) -> str | None:
+        """ACP requires an absolute working directory; anything else is invalid params."""
+        if not isinstance(value, str) or not value or "\x00" in value or not Path(value).is_absolute():
+            return None
+        return value
+
     def handle_session_resume(self, req_id: Any, params: dict[str, Any]) -> None:
         session_id = params.get("sessionId")
         if not isinstance(session_id, str) or not session_id:
             self.send_error(req_id, -32602, "Missing sessionId")
             return
-        cwd = str(params.get("cwd") or os.getcwd())
-        s = self._get_session(session_id) or self._restore_session(session_id, cwd)
+        cwd = self._valid_cwd(params.get("cwd"))
+        if cwd is None:
+            self.send_error(req_id, -32602, "cwd must be an absolute path")
+            return
+        s = self._get_session(session_id)
+        if s is not None and not self._same_dir(s.cwd, cwd):
+            self.send_error(req_id, -32602, "Session is open in another workspace")
+            return
+        s = s or self._restore_session(session_id, cwd)
         self.send_result(
             req_id,
             {"modes": self._modes_state(s), "configOptions": self._config_options(s)},
@@ -698,9 +831,11 @@ class StrixAcpServer:
         )
 
     def handle_session_new(self, req_id: Any, params: dict[str, Any]) -> None:
+        cwd = self._valid_cwd(params.get("cwd"))
+        if cwd is None:
+            self.send_error(req_id, -32602, "cwd must be an absolute path")
+            return
         session_id = str(uuid.uuid4())
-        cwd_raw = params.get("cwd") or os.getcwd()
-        cwd = str(Path(str(cwd_raw)).expanduser())
         # Strix loads its own MCP config in the worker.
         session = SessionState(
             session_id=session_id,
@@ -1073,26 +1208,31 @@ class StrixAcpServer:
 
     @staticmethod
     def _locate_run(raw: str, cwd: str) -> tuple[str, str] | None:
-        """Resolve a run name or a path to (run_name, workspace)."""
-        cand = Path(raw).expanduser()
-        if not cand.is_absolute():
-            cand = Path(cwd) / cand
-        if (cand / "run.json").is_file() and cand.parent.name == "strix_runs":
-            return cand.name, str(cand.parent.parent)
-        named = Path(cwd) / "strix_runs" / raw
-        if (named / "run.json").is_file():
-            return named.name, str(named.parent.parent)
+        """Resolve a run name or a run directory to (run_name, workspace).
+
+        Only runs in ``cwd/strix_runs`` resolve: a path or a name with ``..`` that
+        leads into another workspace is not a run of this session.
+        """
+        try:
+            runs_root = (Path(cwd).expanduser() / "strix_runs").resolve()
+            cand = Path(raw).expanduser()
+            if not cand.is_absolute():
+                cand = Path(cwd) / cand
+            cand = cand.resolve()
+            named = (runs_root / raw).resolve()
+        except (OSError, RuntimeError):
+            return None
+        for run_dir in (cand, named):
+            if run_dir.parent == runs_root and (run_dir / "run.json").is_file():
+                return run_dir.name, str(runs_root.parent)
         return None
 
-    @staticmethod
-    def _session_last_run(s: SessionState) -> tuple[str, str] | None:
+    @classmethod
+    def _session_last_run(cls, s: SessionState) -> tuple[str, str] | None:
+        """The session's last run, only if it still lives in the session's workspace."""
         if not s.last_run:
             return None
-        if s.last_run_dir:
-            run_dir = Path(s.last_run_dir)
-            if run_dir.parent.name == "strix_runs":
-                return run_dir.name, str(run_dir.parent.parent)
-        return s.last_run, s.cwd
+        return cls._locate_run(s.last_run_dir or s.last_run, s.cwd)
 
     def _plan_prompt(
         self,
@@ -1236,9 +1376,7 @@ class StrixAcpServer:
         if resume_requested:
             instruction = resume_instruction
             if resume_selector:
-                located = self._locate_run(resume_selector, cwd) or (
-                    self._locate_run(resume_selector, last_run[1]) if last_run else None
-                )
+                located = self._locate_run(resume_selector, cwd)
                 if located is None:
                     return ScanPlan(
                         kind="error",
@@ -1309,6 +1447,7 @@ class StrixAcpServer:
                 resume_run=run_name,
                 resume_workspace=workspace,
                 extra_targets=extra_targets,
+                mentioned_targets=targets if had_explicit_targets else [],
             )
 
         return ScanPlan(
@@ -1336,9 +1475,12 @@ class StrixAcpServer:
 
     def _run_worker(self, s: SessionState, worker_args: list[str], model_override: str | None = None) -> tuple[int, list[dict[str, Any]], bool]:
         env, api_key = self._worker_env(s, model_override=model_override)
+        # The key travels in the worker's environment, never in argv: a command line
+        # is readable by every local user through /proc and `ps`.
+        if api_key:
+            env["STRIX_ACP_API_KEY"] = api_key
+        secrets = secret_values(env, [api_key])
         cmd = [self._strix_python, "-u", str(WORKER_PATH), *worker_args]
-        if "--api-key" not in worker_args:
-            cmd.extend(["--api-key", api_key])
         if "--session-id" not in worker_args:
             cmd.extend(["--session-id", s.session_id])
         proc = subprocess.Popen(
@@ -1370,7 +1512,7 @@ class StrixAcpServer:
             try:
                 ev = json.loads(line)
             except json.JSONDecodeError:
-                self.emit_thought(s.session_id, line + "\n")
+                self.emit_thought(s.session_id, redact(line, secrets) + "\n")
                 continue
             events.append(ev)
             kind = ev.get("kind")
@@ -1422,14 +1564,16 @@ class StrixAcpServer:
             elif kind == "vuln_deleted":
                 self.emit_text(s.session_id, f"- **Withdrawn `{ev.get('id')}`**: {ev.get('title')}\n")
             elif kind == "error":
-                self.emit_text(s.session_id, f"\n**Strix error:** {ev.get('message')}\n")
+                self.emit_text(s.session_id, f"\n**Strix error:** {redact(str(ev.get('message')), secrets)}\n")
+            elif kind == "preflight_result" and ev.get("error"):
+                ev["error"] = redact(str(ev.get("error")), secrets)
 
         rc = proc.wait()
         err_thread.join(timeout=2)
         s.active_proc = None
         has_error = any(e.get("kind") == "error" for e in events)
         if rc != 0 and not s.cancelled and not has_error:
-            tail = "".join(stderr_lines[-40:]).strip()
+            tail = redact("".join(stderr_lines[-40:]).strip(), secrets)
             if tail:
                 self.emit_text(s.session_id, f"\n**Strix worker exited with status {rc}:**\n```\n{tail}\n```\n")
             else:
@@ -1494,6 +1638,15 @@ class StrixAcpServer:
                 self.send_result(req_id, {"stopReason": "end_turn"})
                 return
 
+            authorized, refused = self._authorize_targets(s, plan)
+            if not authorized:
+                self.emit_text(
+                    s.session_id,
+                    refusal_message(refused, TargetAllowlist.load(), authorization_mode()),
+                )
+                self.send_result(req_id, {"stopReason": "cancelled" if s.cancelled else "end_turn"})
+                return
+
             user_text = plan.instruction.strip()
             if plan.workspace_files:
                 staged = ", ".join(f"`/workspace/{Path(p).name}`" for p in plan.workspace_files)
@@ -1510,7 +1663,7 @@ class StrixAcpServer:
                 scope = ", ".join(f"`{t}`" for t in plan.extra_targets)
                 instruction = (
                     f"{instruction}\n\n"
-                    f"Additional in-scope target(s) authorized by this message: {scope}. "
+                    f"Additional in-scope target(s), authorized by the operator: {scope}. "
                     "Keep this run's existing state and findings: they are part of the "
                     "same assessment, and the new targets are reachable from what was "
                     "already found."
@@ -1616,6 +1769,10 @@ class StrixAcpServer:
     def dispatch(self, req: dict[str, Any]) -> None:
         method = req.get("method")
         req_id = req.get("id")
+        if method is None and ("result" in req or "error" in req):
+            # A response to a request this agent sent (session/request_permission).
+            self._handle_response(req)
+            return
         params = req.get("params")
         if not isinstance(params, dict):
             params = {}
@@ -1649,15 +1806,23 @@ class StrixAcpServer:
             elif req_id is not None:
                 self.send_error(req_id, -32601, f"Method not found: {method}")
         except Exception as exc:
+            self._log_exception()
             if req_id is not None:
-                self.send_error(req_id, -32603, f"Internal error: {exc}", traceback.format_exc())
+                self.send_error(req_id, -32603, f"Internal error: {redact(str(exc))}")
 
     def _run_prompt_safe(self, req_id: Any, params: dict[str, Any]) -> None:
         try:
             self.handle_prompt(req_id, params)
         except Exception as exc:
+            self._log_exception()
             if req_id is not None:
-                self.send_error(req_id, -32603, f"Prompt failed: {exc}", traceback.format_exc())
+                self.send_error(req_id, -32603, f"Prompt failed: {redact(str(exc))}")
+
+    @staticmethod
+    def _log_exception() -> None:
+        """Write a redacted traceback to stderr, the client's log, not to the protocol stream."""
+        sys.stderr.write(redact(traceback.format_exc()))
+        sys.stderr.flush()
 
     def shutdown(self) -> None:
         with self._sessions_lock:
@@ -1679,6 +1844,9 @@ class StrixAcpServer:
                     continue
                 if isinstance(req, dict):
                     self.dispatch(req)
+                else:
+                    # ACP has no batches; anything but an object is not a request.
+                    self.send_error(None, -32600, "Invalid request: expected a JSON-RPC object")
         finally:
             self.shutdown()
         return 0

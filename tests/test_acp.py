@@ -72,6 +72,9 @@ class AcpServerTest(unittest.TestCase):
         self.argv_log = self.home / "argv.jsonl"
         mock = _write_mock_strix(self.home, self.argv_log)
         (self.home / "secret.env").write_text('OPENCODE_GO_API_KEY="test-key"\n')
+        self.targets = self.home / "targets"
+        self.targets.write_text("demo.example\nother.example.net\n")
+        self.targets.chmod(0o600)
         self.env = {
             **os.environ,
             "HOME": str(self.home),
@@ -79,6 +82,8 @@ class AcpServerTest(unittest.TestCase):
             "STRIX_PYTHON": str(mock),
             "STRIX_ACP_STATE": str(self.home / "state"),
             "STRIX_OPENCODE_GO_ENV": str(self.home / "secret.env"),
+            "STRIX_ACP_TARGETS": str(self.targets),
+            "STRIX_ACP_AUTHORIZATION": "allowlist",
             "RUN_DIR": str(self.run_dir),
         }
 
@@ -154,6 +159,218 @@ class AcpServerTest(unittest.TestCase):
             if stream is not None:
                 stream.close()
         proc.wait(timeout=5)
+
+    def _prompt(self, proc, text):
+        _init, session = self.open_session(proc)
+        self.rpc(proc, {"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+                        "params": {"sessionId": session["sessionId"], "prompt": [{"type": "text", "text": text}]}})
+        return self.read_until(proc, 3)
+
+    def test_api_key_is_not_in_worker_argv(self):
+        proc = self.start()
+        try:
+            self._prompt(proc, "/preflight")
+        finally:
+            self.close(proc)
+        calls = [json.loads(line) for line in self.argv_log.read_text().splitlines()]
+        self.assertTrue(calls)
+        for argv in calls:
+            self.assertNotIn("test-key", argv)
+            self.assertNotIn("--api-key", argv)
+
+    def test_worker_stderr_is_redacted(self):
+        leaky = self.script(
+            "leaky-python",
+            "import os, sys\n"
+            "key = os.environ.get('LLM_API_KEY', '')\n"
+            "sys.stderr.write(f'litellm.AuthenticationError: invalid key {key} for model\\n')\n"
+            "raise SystemExit(3)\n",
+        )
+        proc = self.start({"STRIX_PYTHON": str(leaky)})
+        try:
+            msgs = self._prompt(proc, "/preflight")
+        finally:
+            self.close(proc)
+        text = "".join(self.texts(msgs))
+        self.assertIn("invalid key [redacted]", text)
+        self.assertNotIn("test-key", text)
+
+    def _scan_calls(self):
+        if not self.argv_log.exists():
+            return []
+        return [c for c in map(json.loads, self.argv_log.read_text().splitlines()) if "scan" in c]
+
+    def _prompt_answering(self, proc, text, outcome):
+        """Send a prompt and answer every session/request_permission with ``outcome``."""
+        _init, session = self.open_session(proc)
+        self.rpc(proc, {"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+                        "params": {"sessionId": session["sessionId"], "prompt": [{"type": "text", "text": text}]}})
+        msgs, asked = [], []
+        while True:
+            line = proc.stdout.readline()
+            self.assertTrue(line, "unexpected EOF")
+            msg = json.loads(line)
+            msgs.append(msg)
+            if msg.get("method") == "session/request_permission":
+                asked.append(msg["params"])
+                self.rpc(proc, {"jsonrpc": "2.0", "id": msg["id"], "result": {"outcome": outcome}})
+            elif msg.get("id") == 3:
+                return msgs, asked
+
+    def test_unlisted_target_is_refused_and_nothing_starts(self):
+        self.targets.write_text("")
+        proc = self.start()
+        try:
+            msgs = self._prompt(proc, "compare our pricing page with competitor.example.com")
+        finally:
+            self.close(proc)
+        text = "".join(self.texts(msgs))
+        self.assertIn("Not authorized to test `competitor.example.com`. Nothing was started.", text)
+        self.assertIn(str(self.targets), text)
+        self.assertEqual(msgs[-1]["result"]["stopReason"], "end_turn")
+        self.assertEqual(self._scan_calls(), [])
+
+    def test_follow_up_cannot_widen_a_run_scope_silently(self):
+        self.targets.write_text("demo.example\n")
+        proc = self.start()
+        try:
+            msgs = self._prompt(proc, "continue on https://demo.example/login and other.example.net")
+        finally:
+            self.close(proc)
+        text = "".join(self.texts(msgs))
+        self.assertIn("Not authorized to test `other.example.net`", text)
+        self.assertNotIn("Added scope", text)
+        self.assertEqual(self._scan_calls(), [])
+
+    def test_subdomain_follow_up_needs_its_own_authorization(self):
+        self.targets.write_text("demo.example\n")
+        proc = self.start()
+        try:
+            refused = self._prompt(proc, "what does api.demo.example expose?")
+        finally:
+            self.close(proc)
+        self.assertIn("Not authorized to test `api.demo.example`", "".join(self.texts(refused)))
+        self.assertEqual(self._scan_calls(), [])
+
+        self.targets.write_text("demo.example\n*.demo.example\n")
+        proc = self.start()
+        try:
+            self._prompt(proc, "what does api.demo.example expose?")
+        finally:
+            self.close(proc)
+        scans = self._scan_calls()
+        self.assertEqual(len(scans), 1)
+        self.assertIn("--resume", scans[0])
+
+    def test_resuming_a_run_with_unlisted_targets_is_refused(self):
+        self.targets.write_text("")
+        proc = self.start()
+        try:
+            msgs = self._prompt(proc, "/resume keep going")
+        finally:
+            self.close(proc)
+        self.assertIn("Not authorized to test `demo.example`", "".join(self.texts(msgs)))
+        self.assertEqual(self._scan_calls(), [])
+
+    def test_world_writable_targets_file_is_not_trusted(self):
+        self.targets.chmod(0o666)
+        proc = self.start()
+        try:
+            msgs = self._prompt(proc, "/scan demo.example")
+        finally:
+            self.close(proc)
+        text = "".join(self.texts(msgs))
+        self.assertIn("is ignored because another user could edit it", text)
+        self.assertEqual(self._scan_calls(), [])
+
+    def test_workspace_review_needs_no_allowlist(self):
+        self.targets.write_text("")
+        proc = self.start()
+        try:
+            self._prompt(proc, "/scan . review the code")
+        finally:
+            self.close(proc)
+        scans = self._scan_calls()
+        self.assertEqual(len(scans), 1)
+        self.assertEqual(scans[0][scans[0].index("--target") + 1], str(self.work.resolve()))
+
+    def test_ask_mode_scans_only_after_the_user_allows(self):
+        self.targets.write_text("")
+        proc = self.start({"STRIX_ACP_AUTHORIZATION": "ask"})
+        try:
+            _msgs, asked = self._prompt_answering(
+                proc, "/scan demo.example", {"outcome": "selected", "optionId": "allow-once"}
+            )
+        finally:
+            self.close(proc)
+        self.assertEqual(len(asked), 1)
+        self.assertEqual(asked[0]["toolCall"]["rawInput"], {"target": "demo.example"})
+        self.assertEqual({o["kind"] for o in asked[0]["options"]}, {"allow_once", "reject_once"})
+        scans = self._scan_calls()
+        self.assertEqual(len(scans), 1)
+        self.assertIn("demo.example", scans[0])
+
+    def test_ask_mode_refuses_when_rejected_or_cancelled(self):
+        self.targets.write_text("")
+        for outcome in ({"outcome": "selected", "optionId": "reject-once"}, {"outcome": "cancelled"}):
+            proc = self.start({"STRIX_ACP_AUTHORIZATION": "ask"})
+            try:
+                msgs, asked = self._prompt_answering(proc, "/scan demo.example", outcome)
+            finally:
+                self.close(proc)
+            self.assertEqual(len(asked), 1)
+            self.assertIn("Not authorized to test `demo.example`", "".join(self.texts(msgs)))
+        self.assertEqual(self._scan_calls(), [])
+
+    def test_session_cwd_must_be_absolute(self):
+        proc = self.start()
+        try:
+            self.rpc(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
+            self.read_until(proc, 1)
+            for i, cwd in enumerate(("relative/dir", "", None), start=2):
+                self.rpc(proc, {"jsonrpc": "2.0", "id": i, "method": "session/new",
+                                "params": {"cwd": cwd, "mcpServers": []}})
+                reply = self.read_until(proc, i)[-1]
+                self.assertEqual(reply["error"]["code"], -32602, cwd)
+        finally:
+            self.close(proc)
+
+    def test_resume_in_another_workspace_does_not_carry_its_runs(self):
+        other = self.home / "other-workspace"
+        other.mkdir()
+        proc = self.start()
+        try:
+            _init, session = self.open_session(proc)
+            sid = session["sessionId"]
+            # While open, the session cannot be re-bound to another directory.
+            self.rpc(proc, {"jsonrpc": "2.0", "id": 5, "method": "session/resume",
+                            "params": {"sessionId": sid, "cwd": str(other), "mcpServers": []}})
+            self.assertEqual(self.read_until(proc, 5)[-1]["error"]["code"], -32602)
+        finally:
+            self.close(proc)
+        state = json.loads((self.home / "state" / f"{sid}.json").read_text())
+        self.assertEqual(state["last_run"], "mock-run")
+
+        # A new process (a restarted client) reopens it in the other workspace.
+        proc = self.start()
+        try:
+            self.rpc(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
+            self.read_until(proc, 1)
+            self.rpc(proc, {"jsonrpc": "2.0", "id": 2, "method": "session/resume",
+                            "params": {"sessionId": sid, "cwd": str(other), "mcpServers": []}})
+            self.assertIn("result", self.read_until(proc, 2)[-1])
+            msgs = self._prompt_in(proc, sid, "/resume keep going")
+        finally:
+            self.close(proc)
+        self.assertIn("No Strix run to resume in this workspace", "".join(self.texts(msgs)))
+        state = json.loads((self.home / "state" / f"{sid}.json").read_text())
+        self.assertEqual((state["cwd"], state["last_run"]), (str(other), None))
+        self.assertEqual(self._scan_calls(), [])
+
+    def _prompt_in(self, proc, sid, text, req_id=9):
+        self.rpc(proc, {"jsonrpc": "2.0", "id": req_id, "method": "session/prompt",
+                        "params": {"sessionId": sid, "prompt": [{"type": "text", "text": text}]}})
+        return self.read_until(proc, req_id)
 
     def test_capabilities_and_runs(self):
         proc = self.start()
@@ -356,7 +573,7 @@ class AcpServerTest(unittest.TestCase):
             self.assertEqual(len(scans), 1)
             self.assertEqual(scans[0][scans[0].index("--resume") + 1], "mock-run")
             instruction = scans[0][scans[0].index("--instruction") + 1]
-            self.assertIn("Additional in-scope target(s) authorized by this message: `other.example.net`", instruction)
+            self.assertIn("Additional in-scope target(s), authorized by the operator: `other.example.net`", instruction)
         finally:
             self.close(proc)
 
